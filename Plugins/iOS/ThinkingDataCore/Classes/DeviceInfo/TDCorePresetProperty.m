@@ -24,9 +24,8 @@ static NSNumber *g_screenWidth = nil;
 static NSNumber *g_screenHeight = nil;
 #endif
 
-@implementation TDCorePresetProperty
-
-+ (NSDictionary *)staticProperties {
+/// 在静态属性锁内按需填充缓存，取值为 nil 的字段仍可在下次读取时重试。
+static NSDictionary *TDCollectStaticPropertiesLocked(void) {
     NSMutableDictionary *dict = [NSMutableDictionary dictionary];
     if (![TDCorePresetDisableConfig disableBundleId]) {
         if (g_bundleId == nil) {
@@ -104,6 +103,15 @@ static NSNumber *g_screenHeight = nil;
     }
 #endif
     return dict;
+}
+
+@implementation TDCorePresetProperty
+
++ (NSDictionary *)staticProperties {
+    // 采集和远程配置可在不同队列同时冷启动。用同一把锁保护全局缓存，直到本次字典持有所有属性值。
+    @synchronized (TDCorePresetProperty.class) {
+        return TDCollectStaticPropertiesLocked();
+    }
 }
 
 + (NSDictionary *)dynamicProperties {

@@ -12,6 +12,7 @@
 #import "TDAppState.h"
 #import "ThinkingAnalyticsSDKPrivate.h"
 #import "TDAppDelegateProxyManager.h"
+#import "TDSceneDelegateProxy.h"
 #import "TDPushClickEvent.h"
 
 #if __has_include(<ThinkingDataCore/TDCorePresetDisableConfig.h>)
@@ -20,11 +21,22 @@
 #import "TDCorePresetDisableConfig.h"
 #endif
 
-@implementation TDAppLaunchReason
+@interface TDAppLaunchReason ()
+// 主线程读写。激活后只保留已记录的来源，供各 SDK 实例按原时机读取。
+@property (nonatomic, assign) BOOL sceneActivationFinished;
+@end
+
+@implementation TDAppLaunchReason {
+    // 仅用于 Scene 来源选择，不把内部标记写入 #start_reason。
+    BOOL _hasExplicitLaunchSource;
+}
+
+@synthesize appLaunchParams = _appLaunchParams;
 
 + (void)load {
     [[NSNotificationCenter defaultCenter] addObserver:[TDAppLaunchReason sharedInstance] selector:@selector(_applicationDidFinishLaunchingNotification:) name:UIApplicationDidFinishLaunchingNotification object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:[TDAppLaunchReason sharedInstance] selector:@selector(_applicationDidEnterBackgroundNotification:) name:UIApplicationDidEnterBackgroundNotification object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:[TDAppLaunchReason sharedInstance] selector:@selector(applicationActivated:) name:UIApplicationDidBecomeActiveNotification object:nil];
 }
 
 + (void)td_ops_push_click:(NSDictionary *)userInfo {
@@ -77,13 +89,49 @@
     return appLaunchManager;
 }
 
+// 推送回调和 Scene 回调可能交错，来源标记与参数必须一起读写。
+- (NSDictionary *)appLaunchParams {
+    @synchronized (self) {
+        return _appLaunchParams;
+    }
+}
+
+- (void)storeLaunchParams:(NSDictionary *)params explicitSource:(BOOL)explicitSource {
+    @synchronized (self) {
+        _appLaunchParams = [params copy];
+        _hasExplicitLaunchSource = explicitSource;
+    }
+}
+
+- (void)setAppLaunchParams:(NSDictionary *)params {
+    // 原有 AppDelegate 和推送代理直接写入已解析的来源，清空时重新允许 Scene 写入。
+    [self storeLaunchParams:params explicitSource:[params[@"url"] length] || [params[@"data"] count]];
+}
+
 - (void)clearAppLaunchParams {
     self.appLaunchParams = @{@"url":@"",
                              @"data":@{}};
 }
 
 - (void)_applicationDidEnterBackgroundNotification:(NSNotification *)notification {
+    self.sceneActivationFinished = NO;
     [self clearAppLaunchParams];
+}
+
+- (void)applicationActivated:(NSNotification *)notification {
+    self.sceneActivationFinished = YES;
+}
+
+- (void)recordSceneURL:(NSURL *)url {
+    if (self.sceneActivationFinished || [TDCorePresetDisableConfig disableStartReason] || !url.absoluteString.length) {
+        return;
+    }
+    @synchronized (self) {
+        if (!_hasExplicitLaunchSource) {
+            _appLaunchParams = @{@"url": url.absoluteString, @"data": @{}};
+            _hasExplicitLaunchSource = YES;
+        }
+    }
 }
 
 // 拦截冷启动和热启动的参数
@@ -110,12 +158,25 @@
             self.appLaunchParams = @{@"url": [TDCommonUtil string:url],
                                      @"data": @{}};
         } else {
-            self.appLaunchParams = @{@"url": @"",
-                                     @"data": [TDCommonUtil dictionary:data]};
+            // getInitData: 也会返回普通启动参数。无 Scene 链接时照旧保留这些数据。
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            BOOL explicitSource = launchOptions[UIApplicationLaunchOptionsRemoteNotificationKey] ||
+                                  launchOptions[UIApplicationLaunchOptionsLocalNotificationKey] ||
+                                  launchOptions[UIApplicationLaunchOptionsShortcutItemKey] ||
+                                  launchOptions[UIApplicationLaunchOptionsURLKey];
+#pragma clang diagnostic pop
+            [self storeLaunchParams:@{@"url": @"", @"data": [TDCommonUtil dictionary:data]}
+                     explicitSource:explicitSource];
         }
     }
     
     UIApplication *application = [TDAppState sharedApplication];
+    if (@available(iOS 13.0, *)) {
+        if (application) {
+            [TDSceneDelegateProxy startWithApplication:application];
+        }
+    }
     id applicationDelegate = [application delegate];
     if (applicationDelegate == nil)
     {

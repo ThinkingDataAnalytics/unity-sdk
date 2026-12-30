@@ -1,5 +1,7 @@
 #import "ThinkingAnalyticsSDKPrivate.h"
 
+#import <math.h>
+
 #if TARGET_OS_IOS
 
 #import "TDAutoTrackManager.h"
@@ -68,6 +70,7 @@
 #import "UIViewController+TDScreenName.h"
 #import "TDAnalytics+Public.h"
 #import "TDConfigPrivate.h"
+#import "TDSessionManager.h"
 
 #if !__has_feature(objc_arc)
 #error The ThinkingSDK library must be compiled with ARC enabled
@@ -82,8 +85,15 @@
 
 @interface ThinkingAnalyticsSDK () {
     NSString *_accountId;
+    // 与 _accountId 一起由 g_aid_did_lock 保护。登出后的 nil 也是已确定的账号状态。
+    BOOL _accountIdResolved;
     NSString *_identifyId;
 }
+// 仅用于判断通知快照是否跨过身份清理，不控制任务执行或持久化。
+@property (atomic, assign) NSUInteger notificationResetCount;
+// 仅供冷启动时先于身份恢复入队的通知使用，复用原读取结果。
+@property (atomic, copy, nullable) NSString *restoredNotificationAccount;
+@property (atomic, copy, nullable) NSString *restoredNotificationVisitor;
 @property (nonatomic, strong) TDEventTracker *eventTracker;
 @property (nonatomic, strong) TDFile *file;
 @property (nonatomic, strong) TDSuperProperty *superProperty;
@@ -92,8 +102,13 @@
 @property (nonatomic, strong, nullable) NSTimer *timer;
 @property (nonatomic, strong) TDTrackTimer *trackTimer;
 @property (atomic, strong) TDSqliteDataQueue *dataQueue;
+@property (nonatomic, strong) TDSessionManager *sessionManager;
 
 @end
+
+static int64_t TDCurrentTimeMillis(void) {
+    return (int64_t)llround([NSDate date].timeIntervalSince1970 * 1000.0);
+}
 
 @implementation ThinkingAnalyticsSDK
 
@@ -128,6 +143,7 @@ static dispatch_queue_t td_trackQueue;
     ThinkingAnalyticsSDK *lightInstance = [[LightThinkingAnalyticsSDK alloc] initWithAPPID:self.config.appid withServerURL:self.config.serverUrl withConfig:self.config];
     lightInstance.identifyId = [TDDeviceInfo sharedManager].uniqueId;
     lightInstance.propertyPluginManager = self.propertyPluginManager;
+    lightInstance.sessionManager = self.sessionManager;
     return lightInstance;
 }
 
@@ -182,6 +198,7 @@ static dispatch_queue_t td_trackQueue;
         self.ignoredViewControllers = [[NSMutableSet alloc] init];
         self.ignoredViewTypeList = [[NSMutableSet alloc] init];
         self.file = [[TDFile alloc] initWithAppid:instanceAliasName];
+        self.sessionManager = [TDSessionManager managerWithInstanceKey:instanceAliasName store:[[TDFileAnalyticsSessionStore alloc] initWithFile:self.file]];
         [TDAppLifeCycle startMonitor];
         [self registerListener];
 
@@ -298,6 +315,9 @@ static dispatch_queue_t td_trackQueue;
     [self.superProperty clearSuperProperties];
     self.identifyId = [TDDeviceInfo sharedManager].uniqueId;
     self.accountId = nil;
+    self.notificationResetCount++;
+    self.restoredNotificationAccount = nil;
+    self.restoredNotificationVisitor = nil;
     @synchronized (TDSqliteDataQueue.class) {
         [self.dataQueue deleteAll:[self instanceAliasNameOrAppId]];
     }
@@ -310,9 +330,13 @@ static dispatch_queue_t td_trackQueue;
 #pragma mark - Persistence
 - (void)retrievePersistedAccountId {
     [g_aid_did_lock lock];
-    if (self.accountId.length == 0) {
+    if (!_accountIdResolved) {
         NSString *accountId = [self.file unarchiveAccountID];
-        self.accountId = accountId;
+        // 首次读取失败时允许重试，显式登出后则不能再从磁盘恢复旧账号。
+        if (accountId.length > 0) {
+            self.accountId = accountId;
+            self.restoredNotificationAccount = self.accountId;
+        }
     }
     [g_aid_did_lock unlock];
 }
@@ -322,6 +346,7 @@ static dispatch_queue_t td_trackQueue;
     if (self.identifyId.length == 0) {
         NSString *identifyId = [self.file unarchiveIdentifyID];
         self.identifyId = identifyId.length == 0 ? [TDDeviceInfo sharedManager].uniqueId : identifyId;
+        self.restoredNotificationVisitor = self.identifyId;
     }
     [g_aid_did_lock unlock];
 }
@@ -375,7 +400,11 @@ static dispatch_queue_t td_trackQueue;
     TDAppLifeCycleState newState = [[notification.userInfo objectForKey:kTDAppLifeCycleNewStateKey] integerValue];
    
     if (newState == TDAppLifeCycleStateEnd) {
+        // Lifecycle transitions do not count as session activity.
+        [self.sessionManager onEnterBackgroundAtMillis:TDCurrentTimeMillis()];
         [self stopFlushTimer];
+    } else if (newState == TDAppLifeCycleStateStart) {
+        [self.sessionManager onEnterForegroundAtMillis:TDCurrentTimeMillis() timeoutMillis:self.config.sessionTimeout];
     }
 }
 
@@ -438,8 +467,16 @@ static dispatch_queue_t td_trackQueue;
 #pragma mark - Private
 
 - (void)asyncTrackEventObject:(TDTrackEvent *)event properties:(NSDictionary * _Nullable)properties isH5:(BOOL)isH5 {
-    event.accountId = [self innerAccountId];
-    event.distinctId = [self innerDistinctId];
+    [self asyncTrackEventObject:event properties:properties isH5:isH5 accountId:[self innerAccountId] distinctId:[self innerDistinctId]];
+}
+
+- (void)asyncTrackEventObject:(TDTrackEvent *)event
+                  properties:(nullable NSDictionary *)properties
+                        isH5:(BOOL)isH5
+                   accountId:(nullable NSString *)accountId
+                  distinctId:(NSString *)distinctId {
+    event.accountId = accountId;
+    event.distinctId = distinctId;
     [self handleTimeEvent:event];
     [self calibratedTimeWithEvent:event];
     
@@ -556,15 +593,6 @@ static dispatch_queue_t td_trackQueue;
         [event.properties addEntriesFromDictionary:properties];
         [event.properties addEntriesFromDictionary:pluginProperties];
         [event.properties addEntriesFromDictionary:sensitiveProperties];
-
-        jsonObj = event.jsonObject;
-
-        if (event.h5TimeString) {
-            jsonObj[@"#time"] = event.h5TimeString;
-        }
-        if (event.h5ZoneOffSet) {
-            jsonObj[@"#zone_offset"] = event.h5ZoneOffSet;
-        }
     } else {
         [event.properties addEntriesFromDictionary:pluginProperties];
         [event.properties addEntriesFromDictionary:superProperties];
@@ -581,10 +609,25 @@ static dispatch_queue_t td_trackQueue;
 
         properties = [TDPropertyValidator validateProperties:properties validator:event];
         [event.properties addEntriesFromDictionary:properties];
-        
-        jsonObj = event.jsonObject;
     }
 
+    NSString *h5SessionId = nil;
+    if (isH5) {
+        id sessionId = properties[TDAnalyticsSessionIdProperty];
+        if ([sessionId isKindOfClass:[NSString class]] && [sessionId length] > 0) {
+            h5SessionId = sessionId;
+        }
+    }
+    [self fillSessionIdForEvent:event h5SessionId:h5SessionId];
+    jsonObj = event.jsonObject;
+    if (isH5) {
+        if (event.h5TimeString) {
+            jsonObj[@"#time"] = event.h5TimeString;
+        }
+        if (event.h5ZoneOffSet) {
+            jsonObj[@"#zone_offset"] = event.h5ZoneOffSet;
+        }
+    }
     jsonObj = [event formatDateWithDict:jsonObj];
 
     [TDNotificationManager postAnalyticsTrackWithAppId:self.config.appid event:jsonObj];
@@ -596,6 +639,20 @@ static dispatch_queue_t td_trackQueue;
         [self.eventTracker track:jsonObj immediately:event.immediately saveOnly:isSaveOnly];
     }
     TDLogInfo(@"track success");
+}
+
+- (void)fillSessionIdForEvent:(TDTrackEvent *)event h5SessionId:(NSString *)h5SessionId {
+    if (h5SessionId.length > 0) {
+        event.properties[TDAnalyticsSessionIdProperty] = h5SessionId;
+        return;
+    }
+    if ([TDSessionManager isSessionIdDisabled] || self.sessionManager == nil) {
+        return;
+    }
+    NSString *sessionId = [self.sessionManager onEventAtMillis:TDCurrentTimeMillis() timeoutMillis:self.config.sessionTimeout];
+    if (sessionId.length > 0) {
+        event.properties[TDAnalyticsSessionIdProperty] = sessionId;
+    }
 }
 
 #pragma mark - innerFlush control
@@ -835,11 +892,23 @@ static dispatch_queue_t td_trackQueue;
         return;
     }
     TDLogInfo(@"Set distinct ID, Distinct Id = %@", distinctId);
+    // 同一次调用的身份和通知一起入队。归档仍使用执行时的当前访客。
+    [g_aid_did_lock lock];
     self.identifyId = distinctId;
+    NSString *visitor = self.identifyId;
+    NSString *account = self.accountId;
+    BOOL resolved = _accountIdResolved;
+    NSUInteger reset = self.notificationResetCount;
     dispatch_async(td_trackQueue, ^{
         [self.file archiveIdentifyId:self.identifyId];
-        [TDNotificationManager postAnalyticsSetDistinctIdEventWithAppId:self.config.appid accountId:self.accountId distinctId:self.identifyId];
+        self.restoredNotificationVisitor = nil;
+        BOOL cleared = reset != self.notificationResetCount;
+        NSString *notificationAccount = resolved ? account : self.restoredNotificationAccount;
+        [TDNotificationManager postAnalyticsSetDistinctIdEventWithAppId:self.config.appid
+                                                             accountId:cleared ? self.accountId : notificationAccount
+                                                            distinctId:cleared ? self.identifyId : visitor];
     });
+    [g_aid_did_lock unlock];
 }
 
 - (NSString *)innerDistinctId {
@@ -874,24 +943,57 @@ static dispatch_queue_t td_trackQueue;
         TDLogError(@"accountId invald", accountId);
         return;
     }
+    NSString *previousAccountId = [self innerAccountId];
+    BOOL accountChanged = ![previousAccountId isEqualToString:accountId];
     TDLogInfo(@"Login SDK, AccountId = %@", accountId);
     self.accountId = accountId;
+    if (accountChanged) {
+        [self startNewSessionForAccountChange];
+    }
+    NSString *loginAccountId = [accountId copy];
+    [g_aid_did_lock lock];
+    NSString *visitor = self.identifyId;
+    NSUInteger reset = self.notificationResetCount;
     dispatch_async(td_trackQueue, ^{
-        [self.file archiveAccountID:self.accountId];
-        [TDNotificationManager postAnalyticsLoginEventWithAppId:self.config.appid accountId:self.accountId distinctId:self.identifyId];
+        [self.file archiveAccountID:loginAccountId];
+        self.restoredNotificationAccount = nil;
+        NSString *notificationVisitor = visitor ?: self.restoredNotificationVisitor;
+        [TDNotificationManager postAnalyticsLoginEventWithAppId:self.config.appid accountId:loginAccountId
+                                                      distinctId:reset == self.notificationResetCount ? notificationVisitor : self.identifyId];
     });
+    [g_aid_did_lock unlock];
 }
 
 - (void)innerLogout {
     if ([self hasDisabled]) {
         return;
     }
+    NSString *previousAccountId = [self innerAccountId];
     TDLogInfo(@"Logout SDK.");
     self.accountId = nil;
+    if (previousAccountId.length > 0) {
+        [self startNewSessionForAccountChange];
+    }
+    [g_aid_did_lock lock];
+    NSString *visitor = self.identifyId;
+    NSUInteger reset = self.notificationResetCount;
     dispatch_async(td_trackQueue, ^{
         [self.file archiveAccountID:nil];
-        [TDNotificationManager postAnalyticsLogoutEventWithAppId:self.config.appid distinctId:self.identifyId];
+        self.restoredNotificationAccount = nil;
+        NSString *notificationVisitor = visitor ?: self.restoredNotificationVisitor;
+        [TDNotificationManager postAnalyticsLogoutEventWithAppId:self.config.appid
+                                                      distinctId:reset == self.notificationResetCount ? notificationVisitor : self.identifyId];
     });
+    [g_aid_did_lock unlock];
+}
+
+- (void)startNewSessionForAccountChange {
+    if ([TDSessionManager isSessionIdDisabled] || self.sessionManager == nil) {
+        return;
+    }
+    [ThinkingAnalyticsSDK safeAsyncTask:^{
+        [self.sessionManager startNewSessionAtMillis:TDCurrentTimeMillis()];
+    } inQueue:[ThinkingAnalyticsSDK sharedTrackQueue]];
 }
 
 //MARK: - user profile
@@ -1014,6 +1116,12 @@ static dispatch_queue_t td_trackQueue;
     NSDictionary *pluginProperties = [self.propertyPluginManager currentPropertiesForPluginClasses:@[TDPresetPropertyPlugin.class]];
     NSMutableDictionary *presetDic = [NSMutableDictionary dictionary];
     [presetDic addEntriesFromDictionary:pluginProperties];
+    if (![TDSessionManager isSessionIdDisabled]) {
+        NSString *sessionId = self.sessionManager.sessionId;
+        if (sessionId.length > 0) {
+            presetDic[TDAnalyticsSessionIdProperty] = sessionId;
+        }
+    }
     
     NSDateFormatter *timeFormatter = [[NSDateFormatter alloc] init];
     timeFormatter.dateFormat = kDefaultTimeFormat;
@@ -1126,6 +1234,7 @@ static dispatch_queue_t td_trackQueue;
     NSString *key = @"accountId";
     [self willChangeValueForKey:key];
     _accountId = [accountId copy];
+    _accountIdResolved = YES;
     [self didChangeValueForKey:key];
     [g_aid_did_lock unlock];
 }

@@ -71,11 +71,35 @@
 }
 
 - (void)Action_nativeTrackEventWithParams:(nullable NSDictionary *)params {
+    [self trackEventWithParams:params debugOnly:NO];
+}
+
+/// 模块路由可单独传递触发身份，普通事件和无效快照仍使用当前用户。
+- (void)trackEventWithParams:(NSDictionary *)params debugOnly:(BOOL)debugOnly {
     NSString *appId = params[@"appId"];
     NSString *eventName = params[@"eventName"];
     NSDictionary *properties = params[@"properties"];
-    if ([eventName isKindOfClass:NSString.class] && eventName.length > 0) {
+    if (![eventName isKindOfClass:NSString.class] || !eventName.length) {
+        return;
+    }
+    NSDictionary *identity = params[@"eventIdentity"];
+    if (![identity isKindOfClass:NSDictionary.class]) {
+        identity = nil;
+    }
+    NSString *distinctId = identity[@"distinctId"];
+    NSString *accountId = identity[@"accountId"];
+    if ([distinctId isKindOfClass:NSString.class] && distinctId.td_trim.length &&
+        (!accountId || ([accountId isKindOfClass:NSString.class] && accountId.td_trim.length))) {
+        TDTrackEvent *event = [[TDTrackEvent alloc] initWithName:eventName];
+        event.isDebug = debugOnly;
+        ThinkingAnalyticsSDK *sdk = [ThinkingAnalyticsSDK instanceWithAppid:appId];
+        [sdk asyncTrackEventObject:event properties:properties isH5:NO accountId:accountId distinctId:distinctId];
+    } else if (debugOnly) {
+        [TDAnalytics trackDebug:eventName properties:properties appId:appId];
+    } else {
         [TDAnalytics track:eventName properties:properties withAppId:appId];
+    }
+    if (!debugOnly) {
         [TDAnalytics flushWithAppId:appId];
     }
 }
@@ -96,12 +120,7 @@
 }
 
 - (void)Action_nativeTrackDebugEventWithParams:(NSDictionary *)params {
-    NSString *appId = params[@"appId"];
-    NSString *eventName = params[@"eventName"];
-    NSDictionary *properties = params[@"properties"];
-    if ([eventName isKindOfClass:NSString.class] && eventName.length > 0) {
-        [TDAnalytics trackDebug:eventName properties:properties appId:appId];
-    }
+    [self trackEventWithParams:params debugOnly:YES];
 }
 
 - (BOOL)Action_nativeGetEnableAutoPushWithParams:(NSDictionary *)params {

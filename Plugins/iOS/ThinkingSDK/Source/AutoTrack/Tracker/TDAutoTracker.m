@@ -45,7 +45,6 @@
         }
 #endif
         [instance autoTrackWithEvent:event properties:params];
-                
         if (self.autoFlush) [instance innerFlush];
         
         if ([[self class] isEqual:NSClassFromString(@"TDInstallTracker")]) {

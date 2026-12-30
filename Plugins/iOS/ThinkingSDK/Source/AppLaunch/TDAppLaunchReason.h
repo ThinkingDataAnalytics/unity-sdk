@@ -20,6 +20,9 @@ static NSDictionary *appPushClickDic;
 
 - (void)clearAppLaunchParams;
 
+/// 在宿主处理 Scene 回调之前，同步记录本次唤起的首个有效链接。
+- (void)recordSceneURL:(NSURL *)url;
+
 + (void)td_ops_push_click:(NSDictionary *)userInfo;
 
 + (NSDictionary*)getAppPushDic;

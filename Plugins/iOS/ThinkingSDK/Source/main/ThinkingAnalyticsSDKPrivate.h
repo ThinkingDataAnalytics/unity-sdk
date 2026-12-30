@@ -90,6 +90,12 @@ dispatch_sync(dispatch_get_main_queue(), block);\
 + (NSMutableDictionary *)_getAllInstances;
 + (NSString *)defaultAppId;
 - (void)asyncTrackEventObject:(TDTrackEvent *)event properties:(NSDictionary * _Nullable)properties isH5:(BOOL)isH5;
+/// 使用单条事件的身份快照，accountId 为空表示触发时匿名，不改变实例的登录状态。
+- (void)asyncTrackEventObject:(TDTrackEvent *)event
+                  properties:(nullable NSDictionary *)properties
+                        isH5:(BOOL)isH5
+                   accountId:(nullable NSString *)accountId
+                  distinctId:(NSString *)distinctId;
 - (void)asyncUserEventObject:(TDUserEvent *)event properties:(NSDictionary * _Nullable)properties isH5:(BOOL)isH5;
 
 - (instancetype)initWithConfig:(TDConfig *)config;
@@ -109,6 +115,7 @@ dispatch_sync(dispatch_get_main_queue(), block);\
 - (void)innerSetIdentify:(NSString *)distinctId;
 - (void)innerLogin:(NSString *)accountId;
 - (void)innerLogout;
+- (void)startNewSessionForAccountChange;
 - (void)innerUserSet:(NSDictionary *)properties;
 - (void)innerUserUnset:(NSString *)propertyName;
 - (void)innerUserUnsets:(NSArray<NSString *> *)propertyNames;
